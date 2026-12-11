@@ -71,6 +71,111 @@ Other findings:
 The final run (all cached clips, a fixed validation split of 10 clips, tiny and small, rollout and beam 5, with
 horizon tables from t+1 to t+10) is in progress. Its numbers will replace this table when they are ready.
 
+## Model card
+
+### Model details
+
+- **Name:** window-camera human pose and location network (`hmr/hmr.py`, research prototype).
+- **Type:** video model. A frozen DINOv2-S encoder, a slot detector, crop pooling, a causal sliding-window
+  transformer with rotary time encoding and a per-layer KV cache, and a GRU future rollout with optional beam search.
+- **Outputs, per person slot and frame:** box, presence, hip position in the camera frame and world frame,
+  gravity direction, 163-bone 6D pose, six phenotypes, and pose and hip for t+1 .. t+10.
+- **Variants:** tiny (d=128, 2 layers, 4 heads, 1.30M trainable), small (d=256, 4 layers, 8 heads, 5.69M),
+  base (d=384, 6 layers, 6 heads, 15.53M). Beam variants add a few hundred thousand parameters for candidate heads.
+  Each variant uses a frozen DINOv2-S (22.1M) in addition.
+- **Version and date:** research snapshot, December 2026. Code history is in this repository.
+- **Weights:** not published. Checkpoints are kept locally and excluded from the repository.
+- **License:** code under the repository's license; see the credits section for third-party terms.
+
+### Intended use
+
+- Research on recovering 3D human location and pose from a wall-level camera looking into a room, using
+  synthetic data.
+- Benchmarking rollout versus beam search for future pose prediction.
+
+Out of scope: tracking or identifying real people, surveillance, or any deployment on real footage without
+new validation. The model was trained only on rendered data.
+
+### Training data
+
+- **Source:** procedurally rendered Blender clips from the generator in `generator/`. Each clip is 72 frames at
+  640 x 480, with 1 to 3 people.
+- **People:** random body phenotypes, blend shapes, and clothing from the Anny body model.
+- **Motion:** 12 motion-capture clips (CMU BVH), one per person and clip.
+- **Camera and light:** a wall-level camera at about 2.4 m from the room centre, tilted 15 degrees up, with a
+  point light and a sun with probability 0.5. Intrinsics and extrinsics are saved per clip.
+- **Labels:** 3D joints (camera and world), root (hip) positions, 2D boxes, gravity, phenotypes, and 163-bone pose.
+- **Sizes:** 8 clips in the pilot, 22 clips for the interim run, and 100 clips targeted in total (rendering was in
+  progress when this was written, so the final count may be lower).
+
+### Splits
+
+- **Pilot (2-clip held-out):** train 101–106, validate 107–108.
+- **4-fold cross-validation over the first 8 clips:** each fold holds out two clips. Only the tiny variant was
+  completed for all four folds.
+- **Final (fixed):** validate on 101, 104, ..., 128 (10 clips); all other cached clips train. The split is fixed
+  across runs so that numbers are comparable.
+
+### Training procedure
+
+- **Frozen encoder:** DINOv2-S, not fine-tuned. Frames are resized to 252 x 336 (18 x 24 patches). Crops are
+  224 x 224 (16 x 16 patches, average-pooled to 8 x 8). Features are cached once per clip (`hmr/prep_features.py`).
+- **Crops during training:** ground-truth boxes ("oracle" crops). At streaming inference, the network's own boxes
+  are used ("E2E").
+- **Batch:** 4 whole clips (all 72 frames, from frame 0), shuffled each epoch with a fixed seed.
+- **Optimiser:** AdamW, learning rate 1e-3, weight decay 0.05, OneCycle schedule (10% warm-up), gradient clipping
+  at norm 1.0. No data augmentation.
+- **Epochs:** 400 for the pilot and the cross-validation, 90 for the final run (about 2,000 optimiser steps on
+  the larger set).
+- **Loss (sum):** box L1 (x5), presence BCE, hip L1 in camera and world frames (x5), pose L1 (x5), phenotypes L1,
+  future pose L1 for t+1..t+10 (x5), future hip L1 (x5), gravity 1 - cos (x5).
+- **Beam variants only:** a min-over-hypotheses L1 on pose and hip for the closest of the beam paths, plus a
+  cross-entropy ranking loss on the cumulative beam scores.
+- **Seed:** 0 for PyTorch initialisation and data order. One seed per configuration.
+- **Hardware and time:** Apple Silicon Mac, PyTorch MPS backend. The 400-epoch pilot on six clips took about
+  77 s (small) and 117 s (base) of training; the final run is longer.
+
+### Evaluation
+
+- **Oracle:** latest frame and future predictions with ground-truth crops, averaged over validation frames
+  (frames WIN-1 onward, and future frames for which the labels exist).
+- **E2E:** streaming, with DINO run on every frame, crops from predicted boxes, and the KV cache carried across frames.
+- **Metrics:** hip distance in cm (camera frame), bounding-box IoU and recall at IoU > 0.5, presence accuracy,
+  pose geodesic angle in degrees (mean over bones), phenotype MAE, gravity angle, signed hip-depth bias, and
+  latency in ms per frame.
+- **Horizons:** pose and hip at t+0 and each of t+1 .. t+10 (see the horizon tables in `FINAL_REPORT.md`).
+- **Consistency check:** streaming with the KV cache must match the full-sequence forward (max difference
+  about 1e-6 to 2e-5 in the runs so far).
+
+### Results
+
+| Run | Training clips | Held-out hip (oracle, cm) | Held-out pose (E2E, deg, t) | E2E box recall (IoU > 0.5) |
+|---|---|---|---|---|
+| Pilot, tiny | 6 | 78.9 | 37.9 | 0.00 |
+| Pilot, small | 6 | 78.3 | 34.9 | 0.00 |
+| Pilot, base | 6 | 73.5 | 35.1 | 0.00 |
+| Interim, tiny rollout | 22 | 51.2 | 37.9 | 0.00 |
+| Interim, tiny beam 5 (inference width 5) | 22 | 50.1 | 36.7 | 0.00 |
+
+The pilot numbers come from `hmr/BENCHMARK.md`. The interim numbers come from `hmr/FINAL_REPORT.md`.
+Both are single runs, so differences of a few percent are within noise.
+
+### Bias, risks, and limitations
+
+- **Synthetic data only.** Real rooms, lighting, cameras, clothing, and motion are not represented. Performance
+  on real footage is unknown.
+- **Small and narrow training set.** One room layout family, one camera height, and 12 motion clips. Memorisation
+  is the main failure mode observed: training error is about 1 cm and held-out error is 50 to 80 cm.
+- **Depth and boxes do not generalise yet.** Held-out hip depth is biased, and the predicted boxes do not match
+  held-out people at IoU above 0.5. Downstream numbers that depend on E2E boxes are therefore unreliable.
+- **Beam search gives small gains.** At the current scale, horizon errors change by well under one degree and
+  one centimetre.
+- **World error equals camera error by construction**, because the world frame is a rigid transform.
+- **Body shape and skin tone diversity** come from the Anny parametric model and the generator's sampling. Their
+  coverage has not been audited.
+- **Privacy:** the model locates and describes people. Even as a research prototype, it should not be used to
+  monitor people without consent and an independent evaluation.
+
 ## Reproducing
 
 Requirements: macOS or Linux with Blender 5.x (headless), Python 3.13, PyTorch, transformers, and the `anny`

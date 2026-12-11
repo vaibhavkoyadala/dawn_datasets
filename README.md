@@ -41,6 +41,96 @@ regenerated. Third-party assets (`sources/`) are not redistributed here.
 - **Size:** 1.3M (tiny) to 15.5M (base) trainable parameters, plus a frozen 22M-parameter DINOv2-S.
   The whole system is far below 1B parameters.
 
+## Network architecture, layer by layer
+
+The model has three parts: a frozen image encoder, a per-frame stage that finds people and encodes them, and a
+temporal stage that tracks each person through the window and predicts the future. Each person slot is processed
+as its own sequence. Slots are indexed by position, not by identity, so the model does not track people across
+slots.
+
+```
+frame (252 x 336) ──► DINOv2-S (frozen) ──► 433 tokens x 384 ──┐
+                                                                ▼
+                                          Detector: proj + pos, 3 learned slot queries,
+                                          cross-attention over frame tokens, MLP ──► slot s (3 x d)
+                                                                │  heads: box, presence, hip (uv + depth), gravity
+crop per slot (224 x 224) ──► DINOv2-S ──► 65 tokens x 384 ──►  CropPose: proj + pos, cross-attention
+                                          (query = slot s) ──► crop c (3 x d)
+                                                                │
+                                      z = s + c  ──►  Temporal: L causal sliding-window blocks (window 10, RoPE, KV cache)
+                                                                │  per slot, over time
+                                    ┌───────────────────────────┴───────────────────────────┐
+                              latest-frame heads                                   recurrent future (GRU)
+                        pose (163 bones x 6D), pheno (6)              fin ► GRUCell ► fout (deltas), fscore
+                                                                       10 steps: t+1 .. t+10, beam search
+```
+
+### Per-frame stage
+
+1. **Frozen image encoder (DINOv2-S, 22.1M parameters, not trained).** The full frame is resized to 252 x 336,
+   giving 18 x 24 patches plus a CLS token, so 433 tokens of width 384. Each crop is 224 x 224, giving 16 x 16
+   patches, average-pooled to 8 x 8 plus CLS, so 65 tokens.
+2. **Detector.** Input: the 433 frame tokens. A linear projection (384 to d) plus a learned positional embedding
+   (433 x d). Three learned slot queries (3 x d) cross-attend to these tokens through multi-head attention, with a
+   LayerNorm on the queries and a residual connection, then a feed-forward block (d to 4d, GELU, 4d to d, residual).
+   Output: slot embeddings s (3 x d).
+3. **Detector heads (on s).**
+   - Box: linear, then sigmoid, giving centre x, centre y, width and height in normalised image coordinates.
+   - Presence: linear, one logit per slot.
+   - Hip: an image point (linear, then sigmoid) and a depth (linear, then softplus plus 0.3 m). The point is
+     back-projected with the camera intrinsics, so X = (u - cx) z / fx and Y = (v - cy) z / fy.
+   - Gravity: linear on the mean over slots, normalised to unit length, giving the gravity direction in the camera frame.
+4. **Crop encoder (CropPose).** Input: 65 crop tokens per slot. A linear projection (384 to d), a learned positional
+   embedding (65 x d), and a LayerNorm. One multi-head cross-attention layer, with the slot embedding s as the
+   query and the crop tokens as keys and values, gives the crop embedding c (3 x d).
+5. **Fusion.** z = s + c, one d-dimensional vector per slot per frame.
+
+### Temporal stage
+
+6. **Causal sliding-window transformer (Temporal).** L blocks, each with pre-LayerNorm.
+   - Attention: multi-head self-attention, where each frame attends only to the last 10 frames (including itself).
+     Rotary position encoding is applied to queries and keys using the absolute frame index, so scores depend only
+     on relative time. An output projection follows.
+   - Feed-forward: linear (d to 4d), GELU, linear (4d to d).
+   - Each sub-layer has a residual connection. A final LayerNorm follows the last block.
+   - Streaming: each layer caches the keys and values of the last 9 frames plus the current frame, so a new frame
+     costs one attention step. Training uses the same sliding mask over whole clips, so the two give identical outputs
+     (checked: maximum difference about 1e-6 to 2e-5).
+7. **Latest-frame heads.**
+   - Pose: LayerNorm, then linear (d to 978 = 163 bones x 6). Each bone's 6 values are two columns of a rotation
+     matrix, orthonormalised with Gram-Schmidt.
+   - Phenotypes: LayerNorm, then linear (d to 6), then sigmoid.
+
+### Recurrent future (GRU rollout)
+
+8. **Input encoding.** The current pose (978) and hip (3) are concatenated and passed through a linear layer
+   (981 to d) to give the GRU input.
+9. **GRUCell (d to d).** Updates the hidden state for the next frame. The first step's input and hidden state are the
+   temporal output for the latest frame.
+10. **Candidate heads.** fout (linear, d to M x 981) gives M candidate pose and hip deltas per hypothesis.
+    fscore (linear, d to M) gives M logits, converted to log-probabilities with log-softmax.
+11. **Beam search.** Each step, every live hypothesis proposes its M candidates. The top B children by cumulative
+    log-probability survive, and each child's GRU state follows its parent. Ten steps give t+1 .. t+10.
+    Inference returns the path with the highest cumulative score. The deterministic baseline is B = 1, M = 1.
+    Training with beam 5 uses a min-over-hypotheses loss plus a ranking loss on the beam scores.
+
+### Sizes
+
+Trainable parameters, measured from the code (no dropout is used; the activation is GELU throughout):
+
+| Component | tiny (d 128, 2 layers, 4 heads) | small (d 256, 4 layers, 8 heads) | base (d 384, 6 layers, 6 heads) |
+|---|---|---|---|
+| Detector | 0.30M | 1.00M | 2.09M |
+| Crop encoder | 0.12M | 0.38M | 0.77M |
+| Temporal transformer | 0.40M | 3.16M | 10.65M |
+| Latest-frame heads (pose, phenotypes) | 0.13M | 0.25M | 0.38M |
+| Per-frame heads (box, presence, hip, gravity) | under 0.01M | under 0.01M | under 0.01M |
+| Future (encoder, GRU, candidate heads) | 0.35M | 0.90M | 1.64M |
+| **Total trainable** | **1.30M** | **5.69M** | **15.53M** |
+| Beam 5 (5 candidates) | 1.81M | not measured | not measured |
+
+The frozen DINOv2-S adds 22.1M parameters that are not trained. The whole system stays far below 1B parameters.
+
 ## Data
 
 Each clip is 72 frames of a 640 x 480 wall-camera view, with 1 to 3 people, random body shapes and clothing,

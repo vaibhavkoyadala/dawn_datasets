@@ -102,7 +102,7 @@ new validation. The model was trained only on rendered data.
   640 x 480, with 1 to 3 people.
 - **People:** random body phenotypes, blend shapes, and clothing from the Anny body model.
 - **Motion:** 12 motion-capture clips (CMU BVH), one per person and clip.
-- **Camera and light:** a wall-level camera at about 2.4 m from the room centre, tilted 15 degrees up, with a
+- **Camera and light:** a wall-level camera about 2.4 m from the world origin, tilted 15 degrees up, with a
   point light and a sun with probability 0.5. Intrinsics and extrinsics are saved per clip.
 - **Labels:** 3D joints (camera and world), root (hip) positions, 2D boxes, gravity, phenotypes, and 163-bone pose.
 - **Sizes:** 8 clips in the pilot, 22 clips for the interim run, and 100 clips targeted in total (rendering was in
@@ -111,8 +111,8 @@ new validation. The model was trained only on rendered data.
 ### Splits
 
 - **Pilot (2-clip held-out):** train 101–106, validate 107–108.
-- **4-fold cross-validation over the first 8 clips:** each fold holds out two clips. Only the tiny variant was
-  completed for all four folds.
+- **4-fold cross-validation over the first 8 clips:** each fold holds out two clips. Only the tiny rollout baseline
+  completed all four folds; tiny beam 5 finished one fold before the run was stopped.
 - **Final (fixed):** validate on 101, 104, ..., 128 (10 clips); all other cached clips train. The split is fixed
   across runs so that numbers are comparable.
 

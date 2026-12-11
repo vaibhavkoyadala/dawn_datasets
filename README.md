@@ -160,6 +160,26 @@ new validation. The model was trained only on rendered data.
 The pilot numbers come from `hmr/BENCHMARK.md`. The interim numbers come from `hmr/FINAL_REPORT.md`.
 Both are single runs, so differences of a few percent are within noise.
 
+### Error summary (percent)
+
+Percentages use fixed denominators: position as a share of a 2.5 m subject distance (the training clips'
+mean hip depth is about 2.3 to 2.8 m); pose as a share of 180°, the largest geodesic rotation; phenotypes
+are already on a 0 to 1 scale.
+
+| Quantity | Setting | Error | % |
+|---|---|---|---|
+| 3D position | Held-out, oracle crops, 6 clips (pilot) | 73–79 cm | 29–32% |
+| 3D position | Held-out, oracle crops, 22 clips (interim, tiny) | 50–51 cm | 20% |
+| 3D position | Held-out, end to end, pilot | 129–151 cm | 51–60% |
+| 3D position | Held-out, end to end, interim | 121 cm | 48% |
+| 3D position | Training clips | about 1 cm | about 0.4% |
+| Pose | Held-out, oracle, tiny / small / base | 28 / 35 / 69° | 16% / 19% / 38% |
+| Pose | Held-out, end to end, pilot and interim | 35–38° | 19–21% |
+| Pose | Training clip | 18° | 10% |
+| Pose | Reference: identity pose | 119° | 66% |
+| Pose | Reference: mean pose | 128° | 71% |
+| Phenotypes (shape) | Held-out, end to end, pilot | MAE 0.26–0.29 | 26–29% |
+
 ### Bias, risks, and limitations
 
 - **Synthetic data only.** Real rooms, lighting, cameras, clothing, and motion are not represented. Performance
